@@ -1,5 +1,5 @@
 import { describe, expect } from "bun:test";
-import { mkdir } from "node:fs/promises";
+import { mkdir, rename } from "node:fs/promises";
 import { join } from "node:path";
 import { Effect, Layer, Schema } from "effect";
 import { AxConfig, makeTestConfig } from "@ax/lib/config";
@@ -168,6 +168,54 @@ describe("deriveClaudeSubagents on real DuckDB", () => {
         ));
         expect(second).toMatchObject({ discovered: 1, written: 0, skippedUnchanged: 1 });
         expect(cwd).toBe("/child");
+    });
+
+    dtest("writes a fork agent and a Workflow agent with their turns", async () => {
+        const transcriptsDir = tempDir("ax-subagent-fork-workflow-");
+        const workflow = await writeSubagent(transcriptsDir, {
+            parent: "parent",
+            agent: "wf-1",
+            meta: { agentType: "workflow-subagent", description: "build" },
+        });
+        const runDir = join(transcriptsDir, "project-a", "parent", "subagents", "workflows", "wf_1");
+        await mkdir(runDir, { recursive: true });
+        await rename(workflow.path, join(runDir, "agent-wf-1.jsonl"));
+        await rename(workflow.path.replace(/\.jsonl$/, ".meta.json"), join(runDir, "agent-wf-1.meta.json"));
+
+        const fork = await writeSubagent(transcriptsDir, { parent: "parent", agent: "fork-1" });
+        const ref = JSON.stringify({
+            type: "fork-context-ref", agentId: "fork-1", parentSessionId: "parent",
+            parentLastUuid: "uuid-1", contextLength: 224,
+        });
+        await Bun.write(fork.path, `${ref}\n${await Bun.file(fork.path).text()}`);
+
+        let stats: unknown;
+        let rows: ReadonlyArray<unknown> = [];
+        await runWithPlatform(publishCacheFixture(tempDir("ax-subagent-fork-workflow-db-"), dylibPath, (write) =>
+            Effect.gen(function* () {
+                yield* write.put("session", { id: "parent", source: "claude", repository: "repo", cwd: "/parent" });
+                stats = yield* deriveClaudeSubagents(write).pipe(
+                    Effect.provide(configLayer(transcriptsDir)),
+                    Effect.provide(FixturePlatform),
+                );
+                rows = yield* write.rows(Schema.Struct({
+                    id: Schema.String,
+                    parent: Schema.String,
+                    agent_type: Schema.NullOr(Schema.String),
+                    started_at: Schema.String,
+                    turns: Schema.Number,
+                }), `SELECT s.id, sp.in_id AS parent, sp.agent_type,
+                        strftime(s.started_at, '%Y-%m-%dT%H:%M:%S') AS started_at,
+                        (SELECT count(*)::INTEGER FROM turn t WHERE t.session = s.id) AS turns
+                    FROM session s JOIN spawned sp ON sp.out_id = s.id
+                    WHERE s.source = 'claude-subagent' ORDER BY s.id`);
+            }),
+        ));
+        expect(stats).toMatchObject({ discovered: 2, written: 2, missingParent: 0 });
+        expect(rows).toEqual([
+            { id: fork.child, parent: "parent", agent_type: null, started_at: "2026-06-17T10:00:00", turns: 2 },
+            { id: workflow.child, parent: "parent", agent_type: "workflow-subagent", started_at: "2026-06-17T10:00:00", turns: 2 },
+        ]);
     });
 });
 

@@ -53,9 +53,11 @@ const stringField = (row: Record<string, unknown>, key: string): string | null =
 };
 
 /**
- * Walk every project dir, find `<sessionId>/subagents/agent-*.jsonl`, parse
- * minimum metadata. Doesn't open the full file - just first + last line for
- * sessionId / agentId / timestamps so the scan stays cheap.
+ * Walk every project dir, find the agent transcripts under
+ * `<sessionId>/subagents/`, parse minimum metadata. Agents the Agent tool
+ * starts sit directly in that dir; agents of a Workflow run sit deeper, in
+ * `subagents/workflows/<runId>/`, so the dir is walked recursively. Only the
+ * manifest lines are decoded (sessionId / agentId / timestamps).
  */
 const discover = (
     transcriptsDir: string,
@@ -78,13 +80,21 @@ const discover = (
                 .pipe(skipNotFound<ReadonlyArray<string>>([]));
             for (const entry of entries) {
                 if (entry.endsWith(".jsonl")) continue;
+                // Claude Code also keeps regular files here (`sessions-index.json`).
+                // Reading `<file>/subagents` fails with ENOTDIR, not NotFound, and
+                // would stop discovery for every project, so only dirs are entered.
+                const entryInfo = yield* fs
+                    .stat(path.join(fullProject, entry))
+                    .pipe(skipNotFound<FileSystem.File.Info | null>(null));
+                if (entryInfo === null || entryInfo.type !== "Directory") continue;
                 const subagentDir = path.join(fullProject, entry, "subagents");
                 const agentFiles = yield* fs
-                    .readDirectory(subagentDir)
+                    .readDirectory(subagentDir, { recursive: true })
                     .pipe(skipNotFound<ReadonlyArray<string>>([]));
                 for (const agentFile of agentFiles) {
-                    if (!agentFile.endsWith(".jsonl")) continue;
-                    if (!agentFile.startsWith("agent-")) continue;
+                    const name = path.basename(agentFile);
+                    if (!name.endsWith(".jsonl")) continue;
+                    if (!name.startsWith("agent-")) continue;
                     const fullPath = path.join(subagentDir, agentFile);
                     const manifest = yield* parseManifest(fullPath, projectDir);
                     if (manifest) out.push(manifest);
@@ -120,10 +130,15 @@ const buildManifest = (
     const first = decodeJsonOrNull(lines[0] ?? "");
     if (!isRecord(first)) return null;
     const agentId = stringField(first, "agentId");
-    const parentSessionId = stringField(first, "sessionId");
+    // A fork agent's transcript opens with a `fork-context-ref` line. It names
+    // the parent as `parentSessionId` and has no `sessionId` or `timestamp`;
+    // the agent's own records start on the next line.
+    const isForkRef = first.type === "fork-context-ref";
+    const parentSessionId = stringField(first, isForkRef ? "parentSessionId" : "sessionId");
     if (!agentId || !parentSessionId) return null;
     const last = decodeJsonOrNull(lines[lines.length - 1] ?? "");
-    const startedAt = stringField(first, "timestamp");
+    const firstRecord = isForkRef ? decodeJsonOrNull(lines[1] ?? "") : first;
+    const startedAt = isRecord(firstRecord) ? stringField(firstRecord, "timestamp") : null;
     const endedAt = isRecord(last) ? stringField(last, "timestamp") : null;
     return {
         agentId,
